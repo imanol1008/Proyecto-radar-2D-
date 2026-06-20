@@ -1,0 +1,57 @@
+#include <Servo.h> //libreria que controla el servo
+
+Servo miServo;
+
+const int PIN_SERVO = 9;   //señal del servo que controla el ángulo de barrido
+const int PIN_TRIG  = 10;   //pin que dispara el pulso ultrasónico
+const int PIN_ECHO  = 11;   //pin que recibe eco y mide tiempo de retorno
+const int PIN_LED   = 13;   //Led indicador
+
+int angulo    = 0;
+int direccion = 1;  // 1= hacia 180°, -1= hacia 0°
+
+void setup() {
+  Serial.begin(9600);  //comunicación serial con la PC 
+  miServo.attach(PIN_SERVO);
+  pinMode(PIN_TRIG, OUTPUT); //TRIG envía señal 
+  pinMode(PIN_ECHO, INPUT);  //ECHO recibe la señal
+  pinMode(PIN_LED, OUTPUT);
+  miServo.write(0);  // posición inicial
+  delay(1000); //espera 1 segundo antes de iniciar
+}
+
+float medirDistancia() {
+  // genera el pulso electrónico
+  digitalWrite(PIN_TRIG, LOW);
+  delayMicroseconds(2); 
+  digitalWrite(PIN_TRIG, HIGH);
+  delayMicroseconds(10);  //pulso de 10 microsegundos
+  digitalWrite(PIN_TRIG, LOW);
+  long duracion = pulseIn(PIN_ECHO, HIGH); //mide cuanto tarda en volver el eco
+  return duracion * 0.034 / 2;
+}
+
+void loop() {
+  miServo.write(angulo);
+delay(15);
+
+float distancia = medirDistancia(); //mide la distancia en el ángulo actual
+
+//envía el dato por serial "angulo, distancia"
+Serial.print(angulo);  
+Serial.print(",");
+Serial.println(distancia);
+
+// Led enciende si detecta objeto cercano
+if (distancia < 20) {        
+  digitalWrite(PIN_LED, HIGH);
+} else {
+  digitalWrite(PIN_LED, LOW);
+}
+
+delay(5); //pausa antes de siguiente lectura
+
+  angulo += direccion; //avanza el ángulo según la dirección actual del barrido
+  if (angulo >= 180) { angulo = 180; direccion = -1; } //si lega a 180 invierte la dirección
+  if (angulo <= 0)   { angulo = 0;   direccion =  1; } //si llega a 0 invierte la dirección
+}
