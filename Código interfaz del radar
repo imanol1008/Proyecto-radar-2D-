@@ -1,0 +1,344 @@
+import serial   #comunicación con el Arduino por usb
+import math     #funciones para coordenadas polares a cartesianas
+import time     #medir tiempos entre lecturas
+import pygame   #para dibujar el radar
+import sys     
+
+PUERTO   = 'COM4'   #puerto donde está conectado el Arduino
+BAUDRATE = 9600      #velocidad de comunicación serial
+ANCHO    = 800       #ancho de la ventana
+ALTO     = 600       #alto de la ventana
+MAX_DIST = 20         #distancia máxima del radar en cm
+
+#Colores en RGB
+NEGRO     = (0,   0,   0)
+VERDE     = (0,   255, 70)    #línea de barrido (brillante)
+VERDE_OSC = (0,   80,  20)    # círculos y líneas guía (tenue)
+VERDE_MED = (0,   150, 40)    #texto del radar
+ROJO      = (255, 50,  50)    #objeto detectado
+BLANCO    = (255, 255, 255)
+AMARILLO  = (255, 255, 0)     #vector de velocidad
+CIAN      = (0,   200, 255)   #trayectoria parabólica
+
+#Centro del radar
+CENTRO_X = ANCHO // 2     #centrado horizontal
+CENTRO_Y = ALTO - 60      #cerca del borde inferior
+RADIO    = 260            #radio máximo del semicírculo
+
+
+UMBRAL_AGRUPACION = 20   #angulos separados por esta distancia o menos se
+                          # consideran como un mismo objeto 
+MUESTRAS           = 6    #cantidad de lecturas por ángulo
+
+#predicción de trayectoria parabólica
+GRAVEDAD  = 9.8   #aceleración en la ecuación del movimiento (cm/s²)
+PASOS     = 20    #cantidad de puntos que se calculan para dibujar la curva
+DT_PRED   = 0.1   #separación en segundos entre cada punto de la curva
+
+#iniciar Pygame
+pygame.init()
+pantalla = pygame.display.set_mode((ANCHO, ALTO))
+pygame.display.set_caption("Radar 2D")
+reloj    = pygame.time.Clock()             #controla los FPS
+fuente   = pygame.font.SysFont("Courier", 14)          
+fuente_g = pygame.font.SysFont("Courier", 16, bold=True) 
+
+# ─── Estado global del programa ──────────────────────────
+# Lecturas crudas, una entrada por cada ángulo distinto recibido
+historial = {}   # lista de las últimas distancias para suavizar lecturas
+lecturas  = {}   # el reusltado limpio ya para usar
+
+# Tracker del objeto
+objeto_actual   = None   #(x, y, tiempo) del objeto en el último cálculo
+objeto_anterior = None   # (x, y, tiempo) en el cálculo anterior
+vx_actual, vy_actual, velocidad_actual = 0.0, 0.0, 0.0   #vectores de velocidad (cm/s)
+dist_actual = 0.0            #distancia mostrada en pantalla
+
+# Cuenta cuántas lecturas nuevas llegaron desde el último cálculo de velocidad
+lecturas_nuevas = 0
+
+angulo_actual = 0   #último ángulo dado por el Arduino
+
+
+def polar_a_xy(angulo, distancia):
+    """convierte la lectura en coordenadas polares (ángulo + distancia)
+    a coordenadas cartesianas (x, y) en píxeles de pantalla."""
+    escala = RADIO / MAX_DIST                     # cm a píxeles
+    r = min(distancia, MAX_DIST) * escala       #limita la distancia al radio máximo
+    rad = math.radians(angulo)                     #grados a radianes
+    #el ángulo 0 está a la izquierda del radar y el 180 a la derecha
+    x = int(CENTRO_X + r * math.cos(math.pi - rad))
+    y = int(CENTRO_Y - r * math.sin(rad))
+    return x, y
+
+
+def registrar_lectura(ang, dist, t):
+    """guarda un ángulo del arduino y suaviza el ruido del sensor
+    promediando las últimas lecturas en ese mismo ángulo."""
+    global lecturas_nuevas
+
+     #si es la primera vez que vemos este ángulo, le creamos una lista vacía
+    if ang not in historial:
+        historial[ang] = []
+    historial[ang].append(dist) #se agrega la lectura a la nueva lista
+
+    #si ya hay mas de 6 lecturas guardadas se borra la más vieja
+    if len(historial[ang]) > MUESTRAS:
+        historial[ang].pop(0)
+
+    dist_suavizada = sum(historial[ang]) / len(historial[ang])
+    lecturas[ang] = (dist_suavizada, t)
+    lecturas_nuevas += 1   #marca que llegó un dato nuevo
+
+
+def actualizar_tracker_objeto():
+    """Agrupa todas las lecturas vigentes en un solo objeto y calcula su
+    velocidad comparando la posición del objeto agrupado en este cálculo
+    contra la posición del objeto agrupado en el cálculo anterior
+    (delta de posición: anterior vs actual)."""
+    global objeto_actual, objeto_anterior
+    global vx_actual, vy_actual, velocidad_actual, dist_actual, lecturas_nuevas
+
+    lecturas_nuevas = 0   #reinicia el contador para el próximo ciclo
+    ahora = time.time()
+
+    #filtra qué ángulos tienen una lectura vigente y válida 
+    angulos_activos = []
+    for ang in list(lecturas.keys()):
+        dist, t = lecturas[ang]
+        if ahora - t > 0.7:          #lectura vieja: el barrido ya pasó
+            del lecturas[ang]
+            continue
+        if dist >= MAX_DIST:         #fuera de rango: no hay objeto
+            continue
+        angulos_activos.append(ang)
+
+    #si no hay ningún ángulo con objeto detectado, no hay nada que rastrear
+    if not angulos_activos:
+        objeto_actual = None
+        velocidad_actual = 0.0
+        return
+
+    #Agrupa ángulos cercanos entre sí (mismo objeto físico)
+    grupos = []
+    usados = set()
+    for ang in sorted(angulos_activos):
+        if ang in usados:
+            continue
+        grupo = [ang]
+        usados.add(ang)
+        for ang2 in angulos_activos:
+            if ang2 not in usados and abs(ang2 - ang) <= UMBRAL_AGRUPACION:
+                grupo.append(ang2)
+                usados.add(ang2)
+        grupos.append(grupo)
+
+    #se asume que el grupo más grande es el objeto principal detectado
+    grupo_principal = max(grupos, key=len)
+
+    #calcular la posición del objeto
+    xs, ys, dists = [], [], []
+    for a in grupo_principal:
+        dist, t = lecturas[a]
+        x, y = polar_a_xy(a, dist)
+        xs.append(x)
+        ys.append(y)
+        dists.append(dist)
+
+    x = sum(xs) / len(xs)
+    y = sum(ys) / len(ys)
+    dist_actual = sum(dists) / len(dists)
+    t = ahora
+
+    #Avanzar el tracker (lo "actual" pasa a ser "anterior")
+    if objeto_actual is not None:
+        objeto_anterior = objeto_actual
+    objeto_actual = (x, y, t)
+
+    #calcular velocidad usando el delta de posición
+    #velocidad = delta de posición anterior
+    # vs actual, dividido entre el tiempo transcurrido.
+    if objeto_anterior is not None:
+        x_ant, y_ant, t_ant = objeto_anterior
+        delta_t = t - t_ant
+        if delta_t > 0:
+            factor = MAX_DIST / RADIO  #píxeles/seg a cm/seg
+            vx_actual = ((x - x_ant) / delta_t) * factor
+            vy_actual = ((y - y_ant) / delta_t) * factor
+            velocidad_actual = math.sqrt(vx_actual ** 2 + vy_actual ** 2)
+
+
+def dibujar_radar():
+    """Dibuja el fondo del radar: círculos concéntricos con su distancia
+    en cm, líneas de ángulo cada 30 grados, y la línea base horizontal."""
+    for i in range(1, 5):
+        r = int(RADIO * i / 4)
+        pygame.draw.circle(pantalla, VERDE_OSC, (CENTRO_X, CENTRO_Y), r, 1)
+        lbl = fuente.render(f"{int(MAX_DIST * i / 4)}cm", True, VERDE_MED)
+        pantalla.blit(lbl, (CENTRO_X + r + 3, CENTRO_Y - 14))
+
+    for ang in range(0, 181, 30):
+        rad = math.radians(ang)
+        x = CENTRO_X + int(RADIO * math.cos(math.pi - rad))
+        y = CENTRO_Y - int(RADIO * math.sin(rad))
+        pygame.draw.line(pantalla, VERDE_OSC, (CENTRO_X, CENTRO_Y), (x, y), 1)
+        lbl = fuente.render(f"{ang}°", True, VERDE_MED)
+        pantalla.blit(lbl, (x + 3, y - 10))
+
+    pygame.draw.line(pantalla, VERDE_MED,
+                      (CENTRO_X - RADIO, CENTRO_Y), (CENTRO_X + RADIO, CENTRO_Y), 1)
+
+
+def dibujar_barrido():
+    """Dibuja la línea verde que simula el barrido en vida real"""
+    rad = math.radians(angulo_actual)
+    x = CENTRO_X + int(RADIO * math.cos(math.pi - rad))
+    y = CENTRO_Y - int(RADIO * math.sin(rad))
+    pygame.draw.line(pantalla, VERDE, (CENTRO_X, CENTRO_Y), (x, y), 2)
+
+
+def dibujar_flecha(x1, y1, x2, y2, color):
+    """Dibuja una flecha desde (x1,y1) hasta (x2,y2), para mostrar
+    el vector de velocidad del objeto."""
+    if abs(x2 - x1) < 1 and abs(y2 - y1) < 1:
+        return   #vector demasiado pequeño no se dibuja
+
+    pygame.draw.line(pantalla, color, (int(x1), int(y1)), (int(x2), int(y2)), 2)
+
+    #calcula los segmentos que forman la punta de la flecha
+    ang = math.atan2(y2 - y1, x2 - x1)
+    largo = 8
+    angulo_punta = math.pi / 6
+    px1 = x2 - largo * math.cos(ang - angulo_punta)
+    py1 = y2 - largo * math.sin(ang - angulo_punta)
+    px2 = x2 - largo * math.cos(ang + angulo_punta)
+    py2 = y2 - largo * math.sin(ang + angulo_punta)
+    pygame.draw.line(pantalla, color, (int(x2), int(y2)), (int(px1), int(py1)), 2)
+    pygame.draw.line(pantalla, color, (int(x2), int(y2)), (int(px2), int(py2)), 2)
+
+
+def dibujar_trayectoria_parabolica(x, y, vx, vy):
+    """Dibuja la trayectoria parabólica del objeto, como una
+    curva punteada cian.
+
+    Usa vector de velocidad real calculado por el delta de
+    posición anterior vs actual y aplica las ecuaciones del movimiento
+    parabólico para proyectar dónde estaría el objeto en el futuro:
+        x(t) = x0 + vx*t
+        y(t) = y0 + vy*t + 0.5*g*t²
+    la gravedad suma porque en pantalla 'y' crece hacia abajo
+    """
+    escala = RADIO / MAX_DIST
+    velocidad = math.sqrt(vx ** 2 + vy ** 2)
+
+    if velocidad < 0.5:
+        return   #el objeto está prácticamente quieto no hay nada que predecir
+
+    for i in range(PASOS):
+        t_i = i * DT_PRED
+        x_pred = x + vx * t_i * escala
+        y_pred = y + vy * t_i * escala + 0.5 * GRAVEDAD * (t_i ** 2) * escala
+
+        #solo dibuja los puntos dentro del área visible
+        if 0 <= x_pred <= ANCHO and 0 <= y_pred <= ALTO:
+            if i % 2 == 0:   # genera el efecto de línea punteada
+                pygame.draw.circle(pantalla, CIAN, (int(x_pred), int(y_pred)), 2)
+
+
+def dibujar_objetos():
+    """Dibuja en pantalla el objeto actualmente rastreado: posición,
+    vector de velocidad y su trayectoria predicha."""
+    if objeto_actual is None:
+        return   #no hay ningún objeto detectado en este momento
+
+    x, y, t = objeto_actual
+    if time.time() - t > 0.7:
+        return   #el objeto dejó de detectarse, no se dibuja más
+
+    vx, vy, velocidad = vx_actual, vy_actual, velocidad_actual
+
+    dibujar_trayectoria_parabolica(x, y, vx, vy)
+
+    #punto que representa al objeto detectado
+    pygame.draw.circle(pantalla, ROJO, (int(x), int(y)), 12)
+
+    #flecha que muestra hacia dónde y a qué velocidad se mueve
+    escala_flecha = 3
+    x2 = x + vx * escala_flecha * (RADIO / MAX_DIST)
+    y2 = y + vy * escala_flecha * (RADIO / MAX_DIST)
+    dibujar_flecha(x, y, x2, y2, AMARILLO)
+
+    #texto de distancia y velocidad actuales
+    info = fuente.render(f"{dist_actual:.1f}cm", True, ROJO)
+    pantalla.blit(info, (int(x) + 14, int(y) - 6))
+    if velocidad > 0.5:
+        vel_txt = fuente.render(f"{velocidad:.1f}cm/s", True, AMARILLO)
+        pantalla.blit(vel_txt, (int(x) + 14, int(y) + 8))
+
+
+#Conexión Serial con el Arduino
+try:
+    ser = serial.Serial(PUERTO, BAUDRATE, timeout=1)
+    time.sleep(2)   #espera a que el Arduino reinicie tras abrir el puerto
+    print(f"Conectado a {PUERTO}")
+except Exception as e:
+    print(f"Error al conectar: {e}")
+    print("Verificá el puerto COM en el Administrador de dispositivos")
+    sys.exit()
+
+#Loop principal del programa 
+# Cuántas lecturas nuevas hay que esperar antes de recalcular la velocidad.
+# Esto evita recalcular con datos casi idénticos y asegura que el delta de tiempo sea significativo.
+LECTURAS_POR_RECALCULO = 8
+
+running = True
+while running:
+    #procesa eventos de la ventana 
+    for event in pygame.event.get():
+        if event.type == pygame.QUIT:
+            running = False
+        if event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
+            running = False
+
+    #lee una línea del Arduino si hay datos disponibles en el buffer serial
+    if ser.in_waiting > 0:
+        try:
+            linea = ser.readline().decode('utf-8').strip()
+            partes = linea.split(',')
+            if len(partes) == 2:               #formato: "angulo,distancia"
+                ang  = int(partes[0])
+                dist = float(partes[1])
+                angulo_actual = ang
+                registrar_lectura(ang, dist, time.time())
+        except Exception:
+            pass   #ignora líneas corruptas o incompletas (ruido de serial)
+
+    #solo recalcula velocidad cuando llegó un "barrido" nuevo de lecturas,
+    # no en cada frame de los 60 FPS (eso generaría ruido, no velocidad real)
+    if lecturas_nuevas >= LECTURAS_POR_RECALCULO:
+        actualizar_tracker_objeto()
+
+    #Dibujado de toda la escena
+    pantalla.fill(NEGRO)
+    dibujar_radar()
+    dibujar_barrido()
+    dibujar_objetos()
+
+    #innformación de texto en pantalla
+    titulo = fuente_g.render("RADAR 2D", True, VERDE)
+    pantalla.blit(titulo, (20, 20))
+    ang_txt = fuente.render(f"Angulo: {angulo_actual}°", True, VERDE_MED)
+    pantalla.blit(ang_txt, (20, 45))
+
+    #leyenda explicando los símbolos del radar
+    pantalla.blit(fuente.render("● Objeto detectado", True, ROJO), (20, ALTO - 100))
+    pantalla.blit(fuente.render("→ Vector velocidad", True, AMARILLO), (20, ALTO - 80))
+    pantalla.blit(fuente.render("· Trayectoria parabólica", True, CIAN), (20, ALTO - 60))
+
+    pygame.display.flip()   #actualiza lo que se ve en pantalla
+    reloj.tick(60)           # limita el loop a 60 cuadros por segundo
+
+#Cierre del programa
+ser.close()
+pygame.quit()
+sys.exit()
